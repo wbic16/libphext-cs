@@ -31,6 +31,28 @@ Coordinate components are unbounded (as of 0.4.0; releases through 0.3.x saturat
 
 > **Dense graphs:** phext is sparse by design. Coordinate components are unbounded, but a fully-populated dense graph contains the product of its dimensions' extents in scrolls — a dense block spanning 1000 in each of 9 dimensions implies 10^27 scrolls. Materializing, exploding, or indexing such a graph costs memory proportional to its populated scroll count. The old 999 cap never protected against this (999^9 was already unreachable); sparsity does. Keep graphs sparse.
 
+## Durability Profile (0.6.2)
+
+libphext performs no file I/O; persistence belongs to the host. Hosts that store phexts follow three rules: (1) rewrites go to a temp file in the same directory — write all bytes, sync the file, rename over the target, sync the directory; (2) appends write one complete suffix (an `Append`/`AppendBatch` result) in a single write and sync before acknowledging; (3) recovery trusts only what validates — checked scrolls and verified commit markers — and truncates after the last valid scroll. The full profile is in the reference implementation's crate-level docs (libphext-rs `src/lib.rs`).
+
+## Append, Integrity, and Commit (0.6.2)
+
+* `Append` / `AppendBatch` extend a document at its end — the result differs from the input only by a suffix a host can write incrementally.
+* `CheckedScroll` / `VerifyCheckedScroll` / `UncheckScroll` / `FetchChecked` give a scroll an xxh3-128 integrity trailer (the existing `Checksum`), so torn or corrupted scrolls are detectable.
+* `CommitScroll` / `VerifyCommit` bind a batch of scrolls into a marker scroll, so a torn batch is detectable at recovery.
+* `BinaryScroll.EncodeField` / `DecodeField` standardize base64 armour for a binary value inside one line of a text scroll.
+* `Explode` now honors the phext definition: a scroll exists iff it holds at least one byte, so delimiter runs no longer materialize empty scrolls.
+
+## Span Index and Progressive TOC (0.6.2–0.6.4)
+
+* `Spans` builds a borrowed span index: each scroll's coordinate plus the byte range of its text, with no per-scroll string allocation.
+* `TocChildren` / `TocSummary` / `TocScrolls` walk a phext's structure one level at a time — coordinates and sizes, never bodies; `TocScrollsBySuffix` finds scrolls sharing a trailing coordinate suffix across parents.
+
+## The Exocortical Epoch (0.6.5–0.6.6)
+
+* `Epoch` is the shared clock itself: `EpochAt`, `EpochStart`/`EpochEnd`/`EpochRange`, `SecondsIntoEpoch`, `SecondsRemaining`, and Sentron Ages — `AgeAt`, `AgeAtNanos`, `AgeStart`, and the register-grade `CoarseAgeAt`. The epoch is computed, never stored: pure integer math over unix seconds.
+* `Ee` is the signed facade for tool surfaces: `EeAt`, `EeStart`/`EeEnd`/`EeRange`, `FormatEe`, and strict ISO 8601 conversion (`UnixFromIso8601`, `EeFromIso8601`, `Iso8601FromUnix`) with no datetime dependency.
+
 ### Dimension Breaks (ASCII Control Codes)
 
 | Dimension | Name | ASCII Code | Description |

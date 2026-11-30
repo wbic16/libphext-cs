@@ -100,6 +100,55 @@ public static class BinaryScroll
     }
 
     /// <summary>
+    /// The prefix of a binary *field*: arbitrary bytes encoded for one line inside a
+    /// text scroll (a name=value grammar, a WAL entry, a header block). Whole scrolls
+    /// use <see cref="EncodeScroll"/>; fields use this. (0.6.2)
+    /// </summary>
+    public const string FieldPrefix = "phext-field:base64:";
+
+    /// <summary>
+    /// Encodes raw bytes as a single line of text: the field prefix plus RFC 4648
+    /// base64. The result contains no line breaks and none of the nine phext
+    /// dimension-break bytes, so it can sit inside any line-structured scroll. The
+    /// base64 overhead (+33%) is inherent to armouring bytes in a text line; this
+    /// function standardizes the armour so every implementation reads the same field
+    /// the same way.
+    /// </summary>
+    public static string EncodeField(byte[] payload)
+    {
+        return FieldPrefix + Convert.ToBase64String(payload);
+    }
+
+    /// <summary>
+    /// Decodes a field produced by <see cref="EncodeField"/>. Returns null when the
+    /// text lacks the field prefix or its body is not strict base64 - a plain text
+    /// field is not a binary field, and yields null, not bytes. Strictness mirrors
+    /// <see cref="DecodeScroll"/>: the decode is verified by re-encoding.
+    /// </summary>
+    public static byte[]? DecodeField(string text)
+    {
+        if (!text.StartsWith(FieldPrefix, StringComparison.Ordinal)) return null;
+        string body = text.Substring(FieldPrefix.Length);
+
+        byte[] bytes;
+        try
+        {
+            bytes = Convert.FromBase64String(body);
+        }
+        catch (FormatException)
+        {
+            return null;
+        }
+
+        if (!string.Equals(Convert.ToBase64String(bytes), body, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        return bytes;
+    }
+
+    /// <summary>
     /// Stores <paramref name="payload"/> at <paramref name="location"/> as a binary scroll,
     /// unconditionally: the caller has declared this scroll binary, even if the bytes
     /// happen to be valid UTF-8.

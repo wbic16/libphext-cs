@@ -35,7 +35,7 @@
 // ===========================================================================================================
 
 using System.Globalization;
-using System.Security.Cryptography;
+using System.IO.Hashing;
 using System.Text;
 
 namespace Phext;
@@ -582,8 +582,13 @@ public class PhextEngine
             if (!string.IsNullOrEmpty(ps.Scroll))
             {
                 result.Append(AppendScroll(ps, coord));
+                // The tracked coordinate advances only when bytes were emitted.
+                // Advancing it for a skipped empty scroll undercounts the breaks
+                // the next scroll needs and misplaces every scroll after it -
+                // the mirror image of the Explode defect (empty scrolls do not
+                // exist, so they cannot move the write position). (0.6.2)
+                coord = new Coordinate(ps.Coord);
             }
-            coord = new Coordinate(ps.Coord);
         }
 
         return result.ToString();
@@ -623,7 +628,15 @@ public class PhextEngine
         var hash = new Dictionary<Coordinate, string>();
         foreach (var row in parts)
         {
-            hash[new Coordinate(row.Coord)] = row.Scroll;
+            // A scroll exists iff it holds at least one byte - that is the phext
+            // definition (0.6.2). Delimiter runs between distant scrolls tokenize as
+            // empty positioned slots; they are addressing, not content, and never
+            // materialize here. (Phokenize still reports them: it is the tokenizer.
+            // Existence semantics live in Explode.)
+            if (row.Scroll.Length > 0)
+            {
+                hash[new Coordinate(row.Coord)] = row.Scroll;
+            }
         }
         return hash;
     }
@@ -835,15 +848,18 @@ public class PhextEngine
     }
 
     /// <summary>
-    /// Computes an XXH3-128 style checksum (using MD5 as stand-in, can be replaced with xxHash)
-    /// Note: For true compatibility, integrate System.IO.Hashing.XxHash128
+    /// Computes the XXH3-128 checksum of a scroll, as 32 lowercase hex digits.
+    /// Byte-identical to libphext-rs `checksum` (xxhash-rust xxh3_128, formatted as the
+    /// u128 value in hex, zero-padded to 32): the digest bytes System.IO.Hashing returns
+    /// are exactly that hex string. Verified against the reference implementation's
+    /// pinned vectors in tests/ChecksumTests.cs. (Through 0.6.1 this was an MD5 stand-in;
+    /// 0.6.2's checked scrolls and commit markers bind cross-implementation
+    /// verification to the real checksum, so the stand-in had to go.)
     /// </summary>
     public static string Checksum(string phext)
     {
-        // Using MD5 as placeholder - for production, use System.IO.Hashing.XxHash128
         byte[] buffer = Encoding.UTF8.GetBytes(phext);
-        using var md5 = MD5.Create();
-        byte[] hash = md5.ComputeHash(buffer);
+        byte[] hash = XxHash128.Hash(buffer);
         return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
@@ -923,7 +939,8 @@ public class PhextEngine
             while (coord.Scroll < reference.Scroll) { coord.ScrollBreak(); offset++; }
 
             output.Add(new PositionedScroll(new Coordinate(coord), offset.ToString()));
-            offset += phokens[i].Scroll.Length;
+            // byte length, matching libphext-rs (scroll.len() is bytes there)
+            offset += Encoding.UTF8.GetByteCount(phokens[i].Scroll);
         }
 
         return output;
@@ -969,6 +986,568 @@ public class PhextEngine
         string index = Dephokenize(output);
         string offsetStr = Fetch(index, fetchCoord);
         return int.TryParse(offsetStr, out int result) ? result : 0;
+    }
+
+    // -------------------------------------------------------------------------------------------------------
+    // Span index and progressive TOC (0.6.2-0.6.4, ported from libphext-rs src/phext.rs).
+    //
+    // Spans is the borrowed form of Phokenize: the same dimension-break walk, recording
+    // UTF-8 byte ranges instead of allocating a string per scroll. The TOC modes are
+    // built on it in a single pass; scroll bodies are never copied. Empty-scroll
+    // contract, as in Explode: a scroll exists iff it holds at least one byte, so spans
+    // reports only non-empty scrolls.
+    // -------------------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Builds a borrowed span index over <paramref name="phext"/>: one
+    /// <see cref="ScrollSpan"/> per scroll, in document order, giving each scroll's
+    /// coordinate and the byte range of its text in the document's UTF-8 encoding. For
+    /// every returned span, the UTF-8 bytes at [Start, End) are exactly the scroll
+    /// <see cref="Explode"/> returns at that coordinate, and Start is the offset
+    /// <see cref="Offset"/> reports for it. Delimiter runs that encode empty scrolls
+    /// produce no span; an empty document, or a document of only delimiters, produces
+    /// no spans. Chain bytes (0x02 / 0x03) are not dimension breaks, so - exactly as in
+    /// Phokenize and Explode - they are scroll content here.
+    /// </summary>
+    public static List<ScrollSpan> Spans(string phext)
+    {
+        byte[] p = Encoding.UTF8.GetBytes(phext);
+        var result = new List<ScrollSpan>();
+        var coord = new Coordinate();
+        int pi = 0;
+        int max = p.Length;
+
+        while (true)
+        {
+            var begin = new Coordinate(coord);
+            int textStart = -1;
+            int textEnd = max;
+
+            while (pi < max)
+            {
+                byte b = p[pi];
+                if (ApplyBreak(coord, b))
+                {
+                    if (textStart >= 0)
+                    {
+                        textEnd = pi;
+                        pi++;
+                        break;
+                    }
+                }
+                else if (textStart < 0)
+                {
+                    textStart = pi;
+                    begin.CopyFrom(coord);
+                }
+                pi++;
+            }
+
+            if (textStart >= 0)
+            {
+                result.Add(new ScrollSpan(begin, textStart, textEnd));
+            }
+            if (pi >= max) break;
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// The nine components of a coordinate in address order - library, shelf, series,
+    /// collection, volume, book, chapter, section, scroll - the order TOC prefixes
+    /// match against.
+    /// </summary>
+    private static int[] CoordinateComponents(Coordinate coord)
+    {
+        return new[]
+        {
+            coord.Library, coord.Shelf, coord.Series,
+            coord.Collection, coord.Volume, coord.Book,
+            coord.Chapter, coord.Section, coord.Scroll
+        };
+    }
+
+    private static bool PrefixMatches(int[] components, int[] prefix)
+    {
+        for (int i = 0; i < prefix.Length; i++)
+        {
+            if (components[i] != prefix[i]) return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// The progressive table of contents: given a coordinate prefix - the leading
+    /// prefix.Length address components, 0 to 8 of them - returns one
+    /// <see cref="TocChild"/> per distinct value the next dimension takes under that
+    /// prefix, sorted ascending, each with the scroll count and total scroll bytes of
+    /// its subtree. A prefix of 9 or more components has no next dimension and yields
+    /// an empty listing, as does a prefix no scroll matches. The children partition
+    /// their parent: their scrolls and bytes sum to <see cref="TocSummary"/> of the
+    /// same prefix.
+    /// </summary>
+    public static List<TocChild> TocChildren(string phext, int[] prefix)
+    {
+        var result = new List<TocChild>();
+        int depth = prefix.Length;
+        if (depth >= 9) return result;
+        var groups = new SortedDictionary<int, (int Scrolls, int Bytes)>();
+        foreach (var span in Spans(phext))
+        {
+            int[] components = CoordinateComponents(span.Coord);
+            if (PrefixMatches(components, prefix))
+            {
+                int value = components[depth];
+                (int Scrolls, int Bytes) entry = groups.TryGetValue(value, out var found) ? found : (0, 0);
+                groups[value] = (entry.Scrolls + 1, entry.Bytes + span.Length);
+            }
+        }
+        foreach (var kv in groups)
+        {
+            result.Add(new TocChild(kv.Key, kv.Value.Scrolls, kv.Value.Bytes));
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// The size of a subtree: the number of scrolls under <paramref name="prefix"/> (0
+    /// to 9 leading address components) and their total byte length. A full
+    /// 9-component prefix summarizes a single scroll - 1 scroll if it is populated, 0
+    /// if it is not.
+    /// </summary>
+    public static TocSummary TocSummary(string phext, int[] prefix)
+    {
+        var result = new TocSummary(0, 0);
+        if (prefix.Length > 9) return result;
+        foreach (var span in Spans(phext))
+        {
+            int[] components = CoordinateComponents(span.Coord);
+            if (PrefixMatches(components, prefix))
+            {
+                result.Scrolls += 1;
+                result.Bytes += span.Length;
+            }
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Every scroll under <paramref name="prefix"/> (0 to 9 leading address
+    /// components), in document order, as a <see cref="TocScroll"/>: full coordinate
+    /// plus byte length, no bodies. A full 9-component prefix yields the single scroll
+    /// at that coordinate, if populated.
+    /// </summary>
+    public static List<TocScroll> TocScrolls(string phext, int[] prefix)
+    {
+        var result = new List<TocScroll>();
+        if (prefix.Length > 9) return result;
+        foreach (var span in Spans(phext))
+        {
+            int[] components = CoordinateComponents(span.Coord);
+            if (PrefixMatches(components, prefix))
+            {
+                result.Add(new TocScroll(span.Coord, span.Length));
+            }
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Every scroll whose coordinate ENDS with <paramref name="suffix"/> - the trailing
+    /// 1 to 9 address components - in document order, as <see cref="TocScroll"/>
+    /// entries. The relationship primitive: scrolls that share a chapter.section.scroll
+    /// suffix are related wherever their library-through-book parents live. A
+    /// 9-component suffix is a full coordinate and yields at most one scroll; an empty
+    /// suffix yields every scroll, as TocScrolls with an empty prefix does.
+    /// </summary>
+    public static List<TocScroll> TocScrollsBySuffix(string phext, int[] suffix)
+    {
+        var result = new List<TocScroll>();
+        if (suffix.Length > 9) return result;
+        int offset = 9 - suffix.Length;
+        foreach (var span in Spans(phext))
+        {
+            int[] components = CoordinateComponents(span.Coord);
+            bool matches = true;
+            for (int i = 0; i < suffix.Length; i++)
+            {
+                if (components[offset + i] != suffix[i]) { matches = false; break; }
+            }
+            if (matches)
+            {
+                result.Add(new TocScroll(span.Coord, span.Length));
+            }
+        }
+        return result;
+    }
+
+    // -------------------------------------------------------------------------------------------------------
+    // v0.6.2 - append, integrity, and commit primitives (ported from libphext-rs
+    // src/phext.rs). These exist because a phext *store* needs three things the document
+    // API did not say: how to extend a document at its end without rebuilding it, how
+    // to tell a complete scroll from a torn one, and how to tell a complete batch from
+    // a torn one. Hosts persist results following the durability profile in the readme.
+    // -------------------------------------------------------------------------------------------------------
+
+    /// <summary>The trailer line of a checked scroll: a newline, this marker, and the xxh3-128 checksum of everything before it.</summary>
+    private const string CheckMarker = "\nphext-check:xxh3-128:";
+
+    /// <summary>
+    /// Returns <paramref name="scroll"/> with an integrity trailer appended: one final
+    /// line "phext-check:xxh3-128:&lt;checksum of the payload&gt;". In a checked scroll
+    /// the final line is reserved - verification always reads the LAST marker line, and
+    /// the checksum binds the entire payload before it, so a marker line inside the
+    /// payload cannot forge a trailer. The checksum detects accidental corruption and
+    /// torn writes; xxh3 is not a cryptographic hash - this is integrity, not
+    /// authentication. An empty scroll stays empty (a scroll with no bytes does not
+    /// exist, so there is nothing to check).
+    /// </summary>
+    public static string CheckedScroll(string scroll)
+    {
+        if (scroll.Length == 0)
+        {
+            return "";
+        }
+        return scroll + CheckMarker + Checksum(scroll);
+    }
+
+    /// <summary>
+    /// True when <paramref name="scroll"/> ends with a well-formed integrity trailer
+    /// whose checksum matches the payload before it.
+    /// </summary>
+    public static bool VerifyCheckedScroll(string scroll)
+    {
+        int at = scroll.LastIndexOf(CheckMarker, StringComparison.Ordinal);
+        if (at < 0) return false;
+        string payload = scroll.Substring(0, at);
+        string hex = scroll.Substring(at + CheckMarker.Length);
+        if (hex.Length != 32) return false;
+        foreach (char c in hex)
+        {
+            bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!isHex) return false;
+        }
+        return Checksum(payload) == hex;
+    }
+
+    /// <summary>
+    /// Returns the payload of a checked scroll when its trailer verifies; null for
+    /// unchecked, malformed, or corrupted scrolls.
+    /// </summary>
+    public static string? UncheckScroll(string scroll)
+    {
+        if (!VerifyCheckedScroll(scroll)) return null;
+        int at = scroll.LastIndexOf(CheckMarker, StringComparison.Ordinal);
+        return scroll.Substring(0, at);
+    }
+
+    /// <summary>
+    /// Fetches the scroll at <paramref name="target"/> and returns its payload, but only
+    /// when the scroll is checked and verifies. A missing, unchecked, or torn scroll
+    /// yields null - recovery code can treat null as "not committed".
+    /// </summary>
+    public static string? FetchChecked(string phext, Coordinate target)
+    {
+        return UncheckScroll(Fetch(phext, target));
+    }
+
+    /// <summary>
+    /// The dimension index of a dimension-break byte, lowest (scroll) first: scroll 0,
+    /// section 1, chapter 2, book 3, volume 4, collection 5, series 6, shelf 7,
+    /// library 8. Null for any other byte.
+    /// </summary>
+    private static int? BreakDimension(byte b)
+    {
+        if (b == (byte)PhextConstants.SCROLL_BREAK) return 0;
+        if (b == (byte)PhextConstants.SECTION_BREAK) return 1;
+        if (b == (byte)PhextConstants.CHAPTER_BREAK) return 2;
+        if (b == (byte)PhextConstants.BOOK_BREAK) return 3;
+        if (b == (byte)PhextConstants.VOLUME_BREAK) return 4;
+        if (b == (byte)PhextConstants.COLLECTION_BREAK) return 5;
+        if (b == (byte)PhextConstants.SERIES_BREAK) return 6;
+        if (b == (byte)PhextConstants.SHELF_BREAK) return 7;
+        if (b == (byte)PhextConstants.LIBRARY_BREAK) return 8;
+        return null;
+    }
+
+    /// <summary>True for the nine dimension-break bytes (line breaks stay inside a scroll).</summary>
+    private static bool IsDimensionBreak(byte b) => BreakDimension(b) is not null;
+
+    /// <summary>
+    /// The coordinate of the last non-empty scroll in <paramref name="bytes"/> (a
+    /// document prefix with no trailing delimiter bytes: the last byte is content).
+    /// A scroll's coordinate is the fold of every dimension break before it, and a
+    /// break increments its own dimension while resetting every lower dimension to 1 -
+    /// so, read backwards, each component is 1 plus the count of its own breaks after
+    /// the last higher break. This scan walks the bytes backwards and stops as soon as
+    /// every component is settled: a library break settles all lower dimensions at
+    /// once, leaving only a plain count of library breaks over the head. Nothing is
+    /// tokenized and nothing is allocated beyond the result: the cost is the delimiter
+    /// scan itself, not a parse of the document. (The reference implementation scans
+    /// 64 bytes at a time with a SWAR candidate filter; this port visits the same
+    /// bytes in the same order without the filter - identical results.)
+    /// </summary>
+    private static Coordinate LastScrollCoordinate(byte[] bytes)
+    {
+        // count[d]: breaks of dimension d in the suffix scanned so far
+        var count = new int[9];
+        // resolved[d]: component value of dimension d, once a higher break
+        // (or the start of the document) fixes it
+        var resolved = new int?[9];
+        int end = bytes.Length;
+        bool done = false;
+        while (end > 0 && !done)
+        {
+            int start = Math.Max(0, end - 64);
+            for (int j = end - 1; j >= start; j--)
+            {
+                int? d = BreakDimension(bytes[j]);
+                if (d is null) continue;
+                int dim = d.Value;
+                for (int e = 0; e < dim; e++)
+                {
+                    if (resolved[e] is null)
+                    {
+                        resolved[e] = 1 + count[e];
+                    }
+                }
+                count[dim] += 1;
+                if (dim == 8)
+                {
+                    // every lower dimension is settled; the library component is
+                    // 1 plus the library breaks in the unscanned head - a plain
+                    // byte count, with no coordinate state left to track
+                    int head = 0;
+                    for (int k = 0; k < j; k++)
+                    {
+                        if (bytes[k] == (byte)PhextConstants.LIBRARY_BREAK) head++;
+                    }
+                    count[8] += head;
+                    resolved[8] = 1 + count[8];
+                    done = true;
+                    break;
+                }
+            }
+            end = start;
+        }
+        int Value(int d) => resolved[d] ?? (1 + count[d]);
+        return new Coordinate(Value(8), Value(7), Value(6), Value(5), Value(4), Value(3), Value(2), Value(1), Value(0));
+    }
+
+    /// <summary>
+    /// Appends <paramref name="scroll"/> at <paramref name="location"/>, which must sort
+    /// strictly after the document's last non-empty scroll. The result is the input
+    /// with only a delimiter run and the new content added at its end - a host can
+    /// write just that suffix to a file opened in append mode and sync once. Returns
+    /// null when the scroll is empty (empty scrolls do not exist) or the location does
+    /// not sort after the document's end. Trailing delimiter bytes in the input encode
+    /// only empty scrolls, so they are dropped first and never shift the appended
+    /// scroll's address. The document's end is located with a backward delimiter scan
+    /// over the bytes - existing text is never re-tokenized.
+    /// </summary>
+    public static string? Append(string phext, Coordinate location, string scroll)
+    {
+        if (scroll.Length == 0)
+        {
+            return null;
+        }
+        byte[] bytes = Encoding.UTF8.GetBytes(phext);
+        int keep = 0;
+        for (int i = bytes.Length - 1; i >= 0; i--)
+        {
+            if (!IsDimensionBreak(bytes[i]))
+            {
+                keep = i + 1;
+                break;
+            }
+        }
+        var token = new PositionedScroll(location, scroll);
+        if (keep == 0)
+        {
+            return AppendScroll(token, new Coordinate());
+        }
+        var lastBytes = new byte[keep];
+        Array.Copy(bytes, lastBytes, keep);
+        Coordinate last = LastScrollCoordinate(lastBytes);
+        if (location.CompareTo(last) <= 0)
+        {
+            return null;
+        }
+        string prefix = Encoding.UTF8.GetString(bytes, 0, keep);
+        return prefix + AppendScroll(token, last);
+    }
+
+    /// <summary>
+    /// <see cref="Append"/> with an integrity trailer: the stored scroll is
+    /// CheckedScroll(scroll), verifiable later with <see cref="FetchChecked"/>.
+    /// </summary>
+    public static string? AppendChecked(string phext, Coordinate location, string scroll)
+    {
+        return Append(phext, location, CheckedScroll(scroll));
+    }
+
+    /// <summary>
+    /// Appends several scrolls in one call. Entries must be non-empty and in strictly
+    /// ascending coordinate order, the first sorting after the document's end. The
+    /// whole batch is a single suffix of the result, so a host persists it with one
+    /// write and one sync. This is construction atomicity, not storage atomicity: pair
+    /// the batch with a <see cref="CommitScroll"/> as its final entry to make a torn
+    /// batch *detectable* at recovery.
+    /// </summary>
+    public static string? AppendBatch(string phext, IReadOnlyList<(Coordinate Location, string Scroll)> entries)
+    {
+        if (entries.Count == 0)
+        {
+            return null;
+        }
+        for (int i = 1; i < entries.Count; i++)
+        {
+            if (entries[i].Location.CompareTo(entries[i - 1].Location) <= 0)
+            {
+                return null;
+            }
+        }
+        string? outDoc = Append(phext, entries[0].Location, entries[0].Scroll);
+        if (outDoc is null)
+        {
+            return null;
+        }
+        Coordinate coord = entries[0].Location;
+        for (int i = 1; i < entries.Count; i++)
+        {
+            if (entries[i].Scroll.Length == 0)
+            {
+                return null;
+            }
+            outDoc += AppendScroll(new PositionedScroll(entries[i].Location, entries[i].Scroll), coord);
+            coord = entries[i].Location;
+        }
+        return outDoc;
+    }
+
+    /// <summary>
+    /// Builds the commit marker for a batch: a small scroll binding the batch's entry
+    /// count and a checksum over each entry's coordinate and content, in order. Append
+    /// it (via <see cref="AppendBatch"/>) as the batch's final scroll, at a coordinate
+    /// after every entry. The entries here are the (coordinate, content) pairs exactly
+    /// as appended - checked contents included, when the batch uses checked scrolls.
+    /// </summary>
+    public static string CommitScroll(IReadOnlyList<(Coordinate Location, string Content)> entries)
+    {
+        var material = new StringBuilder();
+        foreach (var (coord, content) in entries)
+        {
+            material.Append(coord.ToString());
+            material.Append('\n');
+            material.Append(content);
+            material.Append('\n');
+        }
+        return $"phext-commit:1\ncount={entries.Count}\ncheck={Checksum(material.ToString())}";
+    }
+
+    /// <summary>
+    /// True when the scroll at <paramref name="commit"/> is a commit marker whose count
+    /// matches <paramref name="entries"/> and whose checksum matches the entries'
+    /// current contents, in order. Any missing, altered, or torn entry - or a missing
+    /// marker - yields false: the batch did not commit. The document is indexed with a
+    /// single <see cref="Explode"/> pass and the marker and every entry are read from
+    /// that map (a missing or empty scroll looks up as "" - the same value Fetch
+    /// returns for it).
+    /// </summary>
+    public static bool VerifyCommit(string phext, IReadOnlyList<Coordinate> entries, Coordinate commit)
+    {
+        var map = Explode(phext);
+        string text = map.TryGetValue(commit, out var found) ? found : "";
+        string[] lines = SplitCommitLines(text);
+        if (lines.Length == 0 || lines[0] != "phext-commit:1")
+        {
+            return false;
+        }
+        ulong? count = null;
+        string? check = null;
+        for (int i = 1; i < lines.Length; i++)
+        {
+            string line = lines[i];
+            if (line.StartsWith("count=", StringComparison.Ordinal))
+            {
+                count = ParseCommitUsize(line.Substring(6));
+            }
+            if (line.StartsWith("check=", StringComparison.Ordinal))
+            {
+                check = line.Substring(6);
+            }
+        }
+        if (count is null || count.Value != (ulong)entries.Count)
+        {
+            return false;
+        }
+        var material = new StringBuilder();
+        foreach (var coord in entries)
+        {
+            string content = map.TryGetValue(coord, out var c) ? c : "";
+            if (content.Length == 0)
+            {
+                return false;
+            }
+            material.Append(coord.ToString());
+            material.Append('\n');
+            material.Append(content);
+            material.Append('\n');
+        }
+        return check is not null && check == Checksum(material.ToString());
+    }
+
+    /// <summary>
+    /// Splits a scroll into lines with Rust str::lines semantics: split on '\n', a
+    /// trailing '\r' stripped from each line, and no phantom final line after a
+    /// trailing newline.
+    /// </summary>
+    private static string[] SplitCommitLines(string text)
+    {
+        if (text.Length == 0)
+        {
+            return Array.Empty<string>();
+        }
+        string[] parts = text.Split('\n');
+        int count = parts.Length;
+        if (text.EndsWith('\n'))
+        {
+            count -= 1;
+        }
+        var lines = new string[count];
+        for (int i = 0; i < count; i++)
+        {
+            string line = parts[i];
+            if (line.EndsWith('\r'))
+            {
+                line = line.Substring(0, line.Length - 1);
+            }
+            lines[i] = line;
+        }
+        return lines;
+    }
+
+    /// <summary>
+    /// Parses a non-negative integer with Rust usize::from_str semantics (an optional
+    /// leading '+' is accepted; overflow or any non-digit fails). Null on failure -
+    /// callers assign the result unconditionally, so a later malformed line overwrites
+    /// an earlier good value with null, exactly as the reference parser does.
+    /// </summary>
+    private static ulong? ParseCommitUsize(string text)
+    {
+        string v = text.StartsWith('+') ? text.Substring(1) : text;
+        if (v.Length == 0) return null;
+        foreach (char c in v)
+        {
+            if (c < '0' || c > '9') return null;
+        }
+        if (!ulong.TryParse(v, System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out ulong n))
+        {
+            return null;
+        }
+        return n;
     }
 
     // -------------------------------------------------------------------------------------------------------
