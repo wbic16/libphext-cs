@@ -24,7 +24,7 @@ jobs:
         id: login
         uses: NuGet/login@v1
         with:
-          user: ${{ vars.NUGET_USER }}
+          user: wbic16
 
       - name: Determine version
         id: version
