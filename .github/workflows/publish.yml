@@ -1,0 +1,57 @@
+name: Publish to NuGet
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: NuGet login (Trusted Publishing)
+        id: login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ vars.NUGET_USER }}
+
+      - name: Determine version
+        id: version
+        shell: bash
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            v=$(grep -m1 '<Version>' src/Phext/Phext.csproj | sed -E 's/.*<Version>([^<]+)<\/Version>.*/\1/')
+            echo "version=$v" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Test
+        run: dotnet test -c Release
+
+      - name: Pack and push libphext-cs
+        run: |
+          dotnet pack src/Phext/Phext.csproj -c Release
+          dotnet nuget push "src/Phext/bin/Release/libphext-cs.${{ steps.version.outputs.version }}.nupkg" \
+            --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
+
+      - name: Pack and push Phext.Seal
+        run: |
+          dotnet pack src/Phext.Seal/Phext.Seal.csproj -c Release
+          dotnet nuget push "src/Phext.Seal/bin/Release/Phext.Seal.${{ steps.version.outputs.version }}.nupkg" \
+            --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
