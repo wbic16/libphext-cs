@@ -6,7 +6,7 @@
     <Nullable>enable</Nullable>
     <RootNamespace>Phext</RootNamespace>
     <AssemblyName>libphext</AssemblyName>
-    <Version>0.6.6</Version>
+    <Version>0.6.8</Version>
     <Authors>Will Bickford</Authors>
     <Company>Phext, Inc.</Company>
     <Description>The Fourth Root - C# implementation of phext (11-dimensional plain hypertext)</Description>
@@ -23,6 +23,13 @@
 
   <ItemGroup>
     <PackageReference Include="System.IO.Hashing" Version="8.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The ported loader-internals tests (ParInternalsTests) exercise the
+         internal ParLoader machinery, the C# analog of Rust's in-file
+         #[cfg(test)] module. -->
+    <InternalsVisibleTo Include="Phext.Tests" />
   </ItemGroup>
 
   <ItemGroup>

@@ -624,21 +624,27 @@ public class PhextEngine
     /// </summary>
     public static Dictionary<Coordinate, string> Explode(string phext)
     {
-        var parts = Phokenize(phext);
         var hash = new Dictionary<Coordinate, string>();
-        foreach (var row in parts)
-        {
-            // A scroll exists iff it holds at least one byte - that is the phext
-            // definition (0.6.2). Delimiter runs between distant scrolls tokenize as
-            // empty positioned slots; they are addressing, not content, and never
-            // materialize here. (Phokenize still reports them: it is the tokenizer.
-            // Existence semantics live in Explode.)
-            if (row.Scroll.Length > 0)
-            {
-                hash[new Coordinate(row.Coord)] = row.Scroll;
-            }
-        }
+        ExplodeInto(hash, phext);
         return hash;
+    }
+
+    /// <summary>
+    /// Explodes <paramref name="phext"/> into a caller-owned map (fusion lands in the
+    /// caller's map; with a scroll-count hint the caller can size the map once and fuse
+    /// with a single pass). Built on <see cref="Spans"/>: no per-scroll Phokenize
+    /// intermediate. A scroll exists iff it holds at least one byte - that is the phext
+    /// definition (0.6.2). Delimiter runs between distant scrolls tokenize as empty
+    /// positioned slots in Phokenize; they are addressing, not content, and never
+    /// materialize here, because Spans reports only non-empty scrolls.
+    /// </summary>
+    public static void ExplodeInto(Dictionary<Coordinate, string> map, string phext)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(phext);
+        foreach (var span in Spans(phext))
+        {
+            map[new Coordinate(span.Coord)] = Encoding.UTF8.GetString(bytes, span.Start, span.End - span.Start);
+        }
     }
 
     /// <summary>
@@ -1271,8 +1277,9 @@ public class PhextEngine
         return null;
     }
 
-    /// <summary>True for the nine dimension-break bytes (line breaks stay inside a scroll).</summary>
-    private static bool IsDimensionBreak(byte b) => BreakDimension(b) is not null;
+    /// <summary>True for the nine dimension-break bytes (line breaks stay inside a scroll).
+    /// (Public since 0.6.7, matching libphext-rs, where is_dimension_break became pub.)</summary>
+    public static bool IsDimensionBreak(byte b) => BreakDimension(b) is not null;
 
     /// <summary>
     /// The coordinate of the last non-empty scroll in <paramref name="bytes"/> (a
@@ -1716,4 +1723,76 @@ public class PhextEngine
         }
         return new RangeAddress(a, b);
     }
+
+    // -------------------------------------------------------------------------------------------------------
+    // Parallel loading (0.6.7 / 0.6.8) - ExplodePar, ExplodeParIndex, ExplodeBytes,
+    // and the segment fault contract. The machinery lives in ParLoader
+    // (ParallelLoader.cs); these are the public entry points, mirroring
+    // libphext-rs src/phext.rs. Threading policy (Will, 2026-12-03): ONE
+    // host-matched pool serves the loader; the pool is sized to the host's core
+    // count by default, and the number of tasks in flight is hard-capped at
+    // MaxPoolFactor x cores - dispatch is a worker-pull cursor over a
+    // largest-first work list, so in-flight work can never exceed the worker
+    // count, and the worker count can never exceed the cap.
+    // -------------------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Default leaf threshold for the parallel loader: segments at or below this
+    /// many bytes are parsed whole ("once the content is small enough, you can
+    /// just parse what remains").
+    /// </summary>
+    public const int DefaultLeafThreshold = 256 * 1024;
+
+    /// <summary>
+    /// Threading policy cap for the parallel loader (Will, 2026-12-03): never
+    /// dispatch more than 2x core count tasks in flight at once.
+    /// </summary>
+    public const int MaxPoolFactor = 2;
+
+    /// <summary>
+    /// The parallel loader: hierarchical scan, per-segment parse across one
+    /// host-matched pool (cap: <see cref="MaxPoolFactor"/> x cores in flight),
+    /// odometer fusion, merge in segment order into a pre-sized map. On every
+    /// input where the sequential loader is defined (valid UTF-8), the returned
+    /// map is identical to <see cref="Explode"/>'s; where a segment's bytes are
+    /// invalid UTF-8, that segment is excluded and named in the returned faults -
+    /// its siblings stand.
+    /// </summary>
+    public static (FastMap<Coordinate, string> Map, List<SegmentFault> Faults) ExplodePar(byte[] bytes, LoadOptions opts)
+        => ParLoader.ExplodePar(bytes, opts);
+
+    /// <summary>
+    /// <see cref="ExplodePar"/> with the run's <see cref="LoadReport"/> (pool size
+    /// actually used, maximum tasks observed in flight, segment and scroll counts).
+    /// </summary>
+    public static (FastMap<Coordinate, string> Map, List<SegmentFault> Faults, LoadReport Report) ExplodeParWithReport(byte[] bytes, LoadOptions opts)
+        => ParLoader.ExplodeParWithReport(bytes, opts);
+
+    /// <summary>
+    /// The two-level indirect form of the parallel loader: level 1 maps
+    /// coordinate -> byte range into the resident buffer the caller holds; level 2
+    /// is the buffer itself. Scroll bytes are never copied at load - the input
+    /// moves into RAM exactly once (the read the caller already made), the index
+    /// holds only ranges, and a select materializes just the requested scroll on
+    /// the way out. Same segments, same pool, same faults as
+    /// <see cref="ExplodePar"/>; slicing the input with every returned range
+    /// reproduces the <see cref="Explode"/> map exactly (the string-map form
+    /// remains the differential oracle, not the hosted form).
+    /// </summary>
+    public static (FastMap<Coordinate, (int Start, int End)> Index, List<SegmentFault> Faults) ExplodeParIndex(byte[] bytes, LoadOptions opts)
+        => ParLoader.ExplodeParIndex(bytes, opts);
+
+    /// <summary>
+    /// <see cref="ExplodeParIndex"/> with the run's <see cref="LoadReport"/>.
+    /// </summary>
+    public static (FastMap<Coordinate, (int Start, int End)> Index, List<SegmentFault> Faults, LoadReport Report) ExplodeParIndexWithReport(byte[] bytes, LoadOptions opts)
+        => ParLoader.ExplodeParIndexWithReport(bytes, opts);
+
+    /// <summary>
+    /// The sequential byte-level entry point: same segment fault contract as
+    /// <see cref="ExplodePar"/>, one worker. On valid UTF-8 the map is identical
+    /// to <see cref="Explode"/>'s (in the classic map type).
+    /// </summary>
+    public static (Dictionary<Coordinate, string> Map, List<SegmentFault> Faults) ExplodeBytes(byte[] bytes)
+        => ParLoader.ExplodeBytes(bytes);
 }
