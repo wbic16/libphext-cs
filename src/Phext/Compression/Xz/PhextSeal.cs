@@ -19,16 +19,18 @@
 // * Sealing is deterministic for a given encoder and preset: the same phext bytes seal
 //   to the same sealed bytes.
 //
-// This surface lives in its own assembly because .NET has no built-in xz support: the
-// seal needs liblzma, supplied by the Joveler.Compression.XZ package (which bundles the
-// native library for Windows, Linux, and macOS). The core Phext assembly stays
-// dependency-free - this mirrors how libphext-rs gates the seal behind its `xz` feature.
+// The seal lives in the core assembly under the Phext.Compression.Xz namespace - folded
+// in from the former companion Phext.Seal assembly at 0.6.8, so libphext-cs publishes as
+// a single package. .NET has no built-in xz support: the seal needs liblzma, supplied by
+// the Joveler.Compression.XZ package (which bundles the native library for Windows,
+// Linux, and macOS), which the core package now depends on for this surface. This
+// mirrors how libphext-rs gates the seal behind its `xz` feature.
 // ===========================================================================================================
 
 using System.Text;
 using Joveler.Compression.XZ;
 
-namespace Phext.Seal;
+namespace Phext.Compression.Xz;
 
 public static class PhextSeal
 {

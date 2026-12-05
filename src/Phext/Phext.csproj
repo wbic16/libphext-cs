@@ -14,7 +14,7 @@
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://phext.io</PackageProjectUrl>
     <RepositoryUrl>https://github.com/wbic16/libphext-cs</RepositoryUrl>
-    <PackageTags>phext;hypertext;11-dimensional;coordinate;text</PackageTags>
+    <PackageTags>phext;hypertext;11-dimensional;coordinate;text;xz;compression;seal</PackageTags>
     <GeneratePackageOnBuild>True</GeneratePackageOnBuild>
     <PackageId>$(AssemblyName)-cs</PackageId>
     <Title>libphext-cs</Title>
@@ -23,6 +23,7 @@
 
   <ItemGroup>
     <PackageReference Include="System.IO.Hashing" Version="8.0.0" />
+    <PackageReference Include="Joveler.Compression.XZ" Version="5.0.2" />
   </ItemGroup>
 
   <ItemGroup>

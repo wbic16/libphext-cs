@@ -8,7 +8,7 @@
 
 using Xunit;
 using Phext;
-using Phext.Seal;
+using Phext.Compression.Xz;
 
 namespace Phext.Tests;
 

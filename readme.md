@@ -181,7 +181,7 @@ Byte-oriented entry points — `BinaryScroll.InsertBytes`, `BinaryScroll.Replace
 
 Compression is a seal, not a working format. A phext is authored, edited, and queried as plain text; when a phext is finished — archived, published, or transported — it may be sealed: xz-compressed as a whole. `PhextSeal.Seal` produces a standard xz stream (liblzma) over the phext's exact bytes, encoded at preset 6 with the CRC64 check (the preset is an encoder choice, not a format requirement; any valid xz stream unseals). `PhextSeal.Unseal` restores the exact original bytes, and sealing is deterministic for a given encoder and preset. To unseal foreign content that may carry non-UTF-8 scrolls, unseal to bytes (`Unseal`) and pass them through `BinaryScroll.Ingest`.
 
-The seal lives in the companion assembly **`Phext.Seal`** (namespace `Phext.Seal`, static class `PhextSeal`), because .NET has no built-in xz support: it depends on the Joveler.Compression.XZ package, which bundles the native liblzma for Windows, Linux, and macOS. The core `Phext` assembly stays dependency-free — the same split as libphext-rs gating these capabilities behind its `binary` / `xz` features (binary support above is in the core assembly here, as it needs no dependency).
+The seal lives in the core assembly as namespace **`Phext.Compression.Xz`** (static class `PhextSeal`), folded in from the former companion `Phext.Seal` assembly at 0.6.8 so libphext-cs publishes as a single package. Because .NET has no built-in xz support, it depends on the Joveler.Compression.XZ package, which bundles the native liblzma for Windows, Linux, and macOS — the core package carries that dependency for the seal surface. (libphext-rs gates the same capability behind its `xz` feature; binary support above is in the core assembly here, as it needs no dependency.)
 
 ## Testing
 
@@ -241,18 +241,18 @@ libphext-cs/
 ├── libphext-cs.sln
 ├── README.md
 ├── src/
-│   ├── Phext/
-│   │   ├── Phext.csproj
-│   │   ├── Coordinate.cs
-│   │   ├── PositionedScroll.cs
-│   │   ├── PositionedByteScroll.cs
-│   │   ├── BinaryScroll.cs
-│   │   ├── Range.cs
-│   │   ├── SubspaceBeacon.cs
-│   │   └── PhextEngine.cs
-│   └── Phext.Seal/
-│       ├── Phext.Seal.csproj
-│       └── PhextSeal.cs
+│   └── Phext/
+│       ├── Phext.csproj
+│       ├── Coordinate.cs
+│       ├── PositionedScroll.cs
+│       ├── PositionedByteScroll.cs
+│       ├── BinaryScroll.cs
+│       ├── Range.cs
+│       ├── SubspaceBeacon.cs
+│       ├── PhextEngine.cs
+│       └── Compression/
+│           └── Xz/
+│               └── PhextSeal.cs
 ├── tests/
 │   ├── Phext.Tests.csproj
 │   ├── PhextTests.cs
